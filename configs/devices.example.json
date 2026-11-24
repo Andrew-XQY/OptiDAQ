@@ -1,0 +1,8 @@
+{
+  "_comment": "Device names for the stand-alone tools in experiments/. Copy to devices.json, which Git ignores, and fill in your own names.",
+  "cameras": {
+    "cam1": "CAMERA_DEVICE_1",
+    "cam2": "CAMERA_DEVICE_2"
+  },
+  "filter_wheel": "FILTER_WHEEL_DEVICE"
+}
