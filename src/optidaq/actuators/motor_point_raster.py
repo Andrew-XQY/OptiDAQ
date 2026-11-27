@@ -7,6 +7,7 @@ operation is explicit; the saved validity flag is not relabelled as homed.
 
 from __future__ import annotations
 
+from collections import defaultdict
 from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import asdict, dataclass
@@ -70,7 +71,13 @@ def validate_motor_raster_config(cfg: Mapping[str, Any]) -> None:
                 raise ValueError("motors.reference_counters.%s must fit int32" % name)
     stride, start = scan.get("stride_counts"), scan.get("start_offset_counts")
     span = scan.get("span_counts")
-    if "span_counts" in scan:
+    registered = scan.get("field") == "registered_dmd"
+    if registered:
+        if cfg.get("experiment_version") != "2.0" or reference is None:
+            raise ValueError("registered_dmd needs V2 and a motor reference")
+        if min(scan["nx"], scan["ny"]) < 2 or any(k in scan for k in ("stride_counts", "start_offset_counts", "span_counts")):
+            raise ValueError("registered_dmd uses measured corners and at least two points per axis")
+    elif "span_counts" in scan:
         if "stride_counts" in scan or "start_offset_counts" in scan:
             raise ValueError("scan.span_counts cannot be combined with stride_counts or start_offset_counts")
         if not isinstance(span, Mapping):
@@ -83,7 +90,9 @@ def validate_motor_raster_config(cfg: Mapping[str, Any]) -> None:
             raise ValueError("motors.%s requires a device" % name)
         if axis.get("enabled", True) is not True:
             raise ValueError("both motors must be enabled for a raster")
-        if span is not None:
+        if registered:
+            step = math.inf  # Verify the actual two-dimensional separation after optical registration.
+        elif span is not None:
             width = _integer(span.get(name), "scan.span_counts.%s" % name, positive=True)
             if width % 2 or scan["n" + name] < 2:
                 raise ValueError("span_counts requires an even span and at least two points per axis")
@@ -117,17 +126,75 @@ class MotorRasterPoint:
 def make_motor_raster_plan(cfg: Mapping[str, Any]) -> list[MotorRasterPoint]:
     validate_motor_raster_config(cfg)
     scan = cfg["scan"]
-    x_offsets, y_offsets = (_axis_offsets(scan, name) for name in AXES)
+    if scan.get("field") == "registered_dmd":
+        points = _registered_plan(cfg)
+    else:
+        x_offsets, y_offsets = (_axis_offsets(scan, name) for name in AXES)
+        points = []
+        for row in range(scan["ny"]):
+            columns = range(scan["nx"])
+            if scan.get("serpentine", True) and row % 2:
+                columns = reversed(columns)
+            for column in columns:
+                points.append(MotorRasterPoint(
+                    len(points), row, column,
+                    x_offsets[column], y_offsets[row],
+                ))
+    if cfg.get("experiment_version") == "2.0":
+        bench = cfg["preflight"]["bench"]
+        reference = cfg["motors"]["reference_counters"]
+        previous = reference
+        for point in points:
+            target = dict(x=reference["x"] + point.x_offset_counts, y=reference["y"] + point.y_offset_counts)
+            for axis in AXES:
+                low, high = bench["scan_limits_counts"][axis]
+                if not low <= target[axis] <= high:
+                    raise ValueError(f"Raster point {point.index}: {axis}={target[axis]} outside surveyed scan limits")
+            _check_move_delta(previous, target, bench["max_move_counts"])
+            previous = target
+    return points
+
+
+def _check_move_delta(previous, target, max_move):
+    for axis in AXES:
+        distance = abs(target[axis] - previous[axis])
+        if distance > max_move[axis]:
+            raise ValueError(f"{axis} move {previous[axis]} -> {target[axis]} exceeds "
+                             f"max_move_counts ({distance} > {max_move[axis]})")
+
+
+def _registered_plan(cfg):
+    """Bilinear interpolation between the four verified motor commands, in camera order."""
+    scan, motors = cfg["scan"], cfg["motors"]
+    corners = scan.get("registered_corners", {})
+    names = ("upper_left", "upper_right", "lower_right", "lower_left")
+    if set(corners) != set(names):
+        raise ValueError("registered_dmd requires all four measured corners")
+    vertices = [tuple(_integer(corners[name][axis], axis) for axis in AXES) for name in names]
+    edges = [(b[0]-a[0], b[1]-a[1]) for a, b in zip(vertices, vertices[1:] + vertices[:1])]
+    turns = [a[0]*b[1] - a[1]*b[0] for a, b in zip(edges, edges[1:] + edges[:1])]
+    if not (all(t > 0 for t in turns) or all(t < 0 for t in turns)):
+        raise ValueError("Registered motor corners do not form an ordered convex field")
+    nx, ny = scan["nx"] - 1, scan["ny"] - 1
+    reference = motors["reference_counters"]
+    sx, sy = (math.floor(2 * motors[axis]["tol_counts"]) + 1 for axis in AXES)
+    cells = defaultdict(list)
     points = []
-    for row in range(scan["ny"]):
-        columns = range(scan["nx"])
+    for row in range(ny + 1):
+        columns = range(nx + 1)
         if scan.get("serpentine", True) and row % 2:
             columns = reversed(columns)
         for column in columns:
-            points.append(MotorRasterPoint(
-                len(points), row, column,
-                x_offsets[column], y_offsets[row],
-            ))
+            weights = ((nx-column)*(ny-row), column*(ny-row), column*row, (nx-column)*row)
+            x, y = (round(Fraction(sum(w*v[a] for w, v in zip(weights, vertices)), nx*ny)) for a in (0, 1))
+            # Distinct grid positions must be distinguishable at the configured encoder tolerances.
+            cx, cy = x // sx, y // sy
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    if any(abs(x-px) < sx and abs(y-py) < sy for px, py in cells.get((cx+dx, cy+dy), ())):
+                        raise ValueError("Registered grid contains overlapping motor tolerance boxes")
+            cells[cx, cy].append((x, y))
+            points.append(MotorRasterPoint(len(points), row, column, x-reference["x"], y-reference["y"]))
     return points
 
 
@@ -267,7 +334,10 @@ class MotorPointRasterController:
 
     def _move(self, targets: Mapping[str, int]) -> dict:
         try:
-            self._read_idle()
+            readbacks = self._read_idle()
+            if self.cfg.get("experiment_version") == "2.0":
+                current = {name: readbacks[name]["position_counter"] for name in AXES}
+                _check_move_delta(current, targets, self.cfg["preflight"]["bench"]["max_move_counts"])
             for name, axis in self.axes.items():
                 self._check_stop()
                 actual = self._counter(axis, axis.acquisition())

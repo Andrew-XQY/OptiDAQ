@@ -377,3 +377,64 @@ def test_cancellation_before_preflight_does_not_create_a_run_or_touch_axes(lab):
         lab.run(should_stop=lambda: True)
     assert not lab.axes and not lab.calls and not lab.taps and not lab.backends
     assert not Path(lab.cfg["run"]["data_root"], "runs").exists()
+
+
+def test_v2_dmd_commits_only_fresh_pairs_to_their_displayed_pattern(lab, tmp_path, monkeypatch):
+    from hashlib import sha256
+    from unittest.mock import Mock
+    from optidaq.daq.lab_capture import FreshPairGate
+
+    # Feed a frame inside the guard and a fresh frame per camera per pattern.
+    ns = 1_000_000_000
+    epoch = 1_900_000_000_000_000_000
+
+    class Clock:
+        mono = 6 * ns
+        def time_ns(self):
+            return epoch + self.mono
+        def monotonic_ns(self):
+            return self.mono
+        def monotonic(self):
+            return self.mono / ns
+
+    class Gate(FreshPairGate):
+        def wait_pair(self, timeout, check):
+            early = 2 * self.request.step_id + 1
+            for step in (early, early + 1):
+                self.clock.mono = (step + 1) * 4 * ns
+                for cam in self.aliases:
+                    self.receive(source_frame(cam, step))
+            result = super().wait_pair(timeout, check)
+            self.clock.mono += 2 * ns
+            return result
+
+    gate = Gate(lab.cfg["cameras"], lab.cfg["capture"], clock=Clock())
+    monkeypatch.setattr(runner, "FreshPairGate", lambda *_: gate)
+    source = tmp_path / "patterns"
+    source.mkdir()
+    for index in range(2):
+        Image.fromarray(np.full((2,2), index, dtype=np.uint8)).save(source / f"{index}.png")
+    lab.cfg["dmd"] = {"count": 2, "streams": [{"name": "png_dir", "params": {"path": str(source)}}]}
+    lab.cfg["writer"]["configure_cameras"] = False
+    projector = Mock(height=2, width=2)
+    projector.metadata.return_value = {}
+    projector.show.side_effect = lambda frame: setattr(projector, "frame_sha256", sha256(frame).hexdigest())
+    projector.verify_held.side_effect = lambda point: {"index": point.index, "digest": projector.frame_sha256}
+    before = {cam: lab.settings[cam.upper()] for cam in lab.cfg["cameras"]}
+    lifecycle = {"acquisition_readback": {"camera_settings": before}}
+    run = runner.run_paired_lab(lab.cfg, tmp_path / "v2.json", lifecycle=lifecycle, projector=projector)
+    projector.close.assert_called_once()
+    assert gate.discarded["inside_host_transition_guard"] == 4
+    with sqlite3.connect(run / "dataset.db") as db:
+        images = db.execute("SELECT camera, sample_id, source_image_number, sync_json FROM images ORDER BY camera,sample_id").fetchall()
+    assert len(images) == 4
+    for cam, sample_id, number, sync in images:
+        step = sample_id - 1
+        assert number == source_frame(cam, 2 * step + 2).source_image_number
+        capture = json.loads(sync)["capture"]
+        info = capture["actuator"]
+        assert info["pattern_index"] == step and info["dmd_source_id"] == f"{step}.png"
+        expected = np.array(Image.open(source / f"{step}.png"))
+        np.testing.assert_array_equal(np.array(Image.open(run / info["dmd_pattern_file"])), expected)
+        assert info["dmd_frame_sha256"] == sha256(expected).hexdigest()
+        assert capture["actuator_held_readbacks"]["digest"] == info["dmd_frame_sha256"]

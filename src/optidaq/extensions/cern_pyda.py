@@ -22,6 +22,7 @@ import pyrbac
 from pyda_rda3 import RdaProvider
 
 from optidaq.daq.contracts import NO_PULSE_ID, Frame
+from optidaq.extensions.lab_camera import camera_setting_for_alias
 from optidaq.daq.sync_tools import (
     choose_frame_sync_candidate,
     extract_sync_candidates,
@@ -580,57 +581,6 @@ def camera_map_from_config(config: Mapping[str, Any]) -> Dict[str, str]:
         return resolved
 
     raise RuntimeError("config cameras must be an object or list")
-
-
-def camera_setting_for_alias(
-    alias: str,
-    camera_setting: Mapping[str, Any],
-    camera_aliases: Iterable[str],
-) -> Dict[str, Any]:
-    if "default" in camera_setting or "per_camera" in camera_setting:
-        default = camera_setting.get("default", {})
-        per_camera = camera_setting.get("per_camera", {})
-        if not isinstance(default, MappingABC):
-            raise RuntimeError("camera_setting.default must be an object")
-        if not isinstance(per_camera, MappingABC):
-            raise RuntimeError("camera_setting.per_camera must be an object")
-        specific = per_camera.get(alias, {})
-        if not isinstance(specific, MappingABC):
-            raise RuntimeError(
-                "camera_setting.per_camera.%s must be an object" % alias
-            )
-        merged = {
-            key: value
-            for key, value in default.items()
-            if not str(key).startswith("_")
-        }
-        merged.update(
-            {
-                key: value
-                for key, value in specific.items()
-                if not str(key).startswith("_")
-            }
-        )
-        return merged
-
-    alias_keys = set(camera_aliases).intersection(camera_setting)
-    if alias_keys:
-        if alias not in camera_setting:
-            raise RuntimeError("camera_setting missing camera %s" % alias)
-        specific = camera_setting[alias]
-        if not isinstance(specific, MappingABC):
-            raise RuntimeError("camera_setting.%s must be an object" % alias)
-        return {
-            key: value
-            for key, value in specific.items()
-            if not str(key).startswith("_")
-        }
-
-    return {
-        key: value
-        for key, value in camera_setting.items()
-        if not str(key).startswith("_")
-    }
 
 
 def _roi_values(config_roi: Mapping[str, Any]) -> Tuple[int, int, int, int]:

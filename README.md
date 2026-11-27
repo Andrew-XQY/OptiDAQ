@@ -67,3 +67,33 @@ python parse/export_scientific_png.py --config parse/export_config_full.json --r
 The export writes one PNG folder per camera plus `dataset.db`. Adjust the crop in the export configuration to your images, or set `crop_enabled` to `false` to keep full frames.
 
 For lab runs with a DMD or a point-by-point motor raster, use `experiments/experiment_lab_v1.py` with `configs/experiment_lab_v1.json` or `configs/experiment_lab_motor_raster.json`. These save PNGs and `dataset.db` during acquisition.
+
+## Optical lab experiment V2.0
+
+One recipe drives preflight, acquisition and the Cam2 maximum-intensity projection. Start from `configs/experiment_lab_v2.example.json` and save the working copy as `configs/experiment_lab_v2.json`. Set the local output path, device names, surveyed motor limits, probe points, dock and waypoint for your bench. The two example datasets are a 5 × 5 registered laser raster (`Laser5`) and three DMD patterns (`DMD3`). Each entry in `datasets` inherits the common settings and overrides the fields it specifies.
+
+Check the working recipe offline:
+
+```bash
+python experiments/experiment_lab_v2.py --check-config
+```
+
+Run only the live laser-centre check:
+
+```bash
+python experiments/experiment_lab_v2.py --dataset Laser5 --preflight-only laser_center
+```
+
+After you confirm the motor coordinates, preflight parks the laser and projects the reference field on Cam2. It then releases the DMD, measures the laser centre and four corner spots, corrects their registration and verifies them on the final crop. The terminal shows the seed, corrected command, encoder readback and Cam2 residual. The example aims for 4 pixels and accepts up to 14 pixels for the centre. The check finishes by docking the laser and restoring the cameras.
+
+Run the full recipe:
+
+```bash
+python experiments/experiment_lab_v2.py
+```
+
+The full preflight also measures the Cam1 fibre ROI, the Cam2 field ROI and clipping at the science settings. Configure margins, clipping limits and Cam1 fallback exposures under `preflight`. A clipping override requires `saturation.allow_override` and `--override-saturation "reason"`. The receipt retains the failed measurements and the reason.
+
+Each published dataset contains `cam1/`, `cam2/`, `dataset.db` and the configured `Cam2 MIP.png`. The SQLite `run_info` row keyed by `resolved_config_json` contains the authored recipe (`lifecycle.requested_config`), measured registration (`lifecycle.preflight`), applied settings (`config`) and device readbacks at acquisition start (`lifecycle.acquisition_readback`). The `acquisition_end_readback` row records the measured ROIs, gains, exposures and motor counters before parking. The `bench_cleanup` row records the final dock readback. Operational receipts and interrupted captures live under the `sessions/` directory in `run.data_root`.
+
+To regenerate the projection from a published dataset, run `python -m optidaq.analysis.cam2_mip /path/to/dataset` with OptiDAQ installed.

@@ -1,7 +1,7 @@
 """Run optional actions against a finished dataset, without hardware access.
 
-Only the standard library is imported here. Each action runs in a separate
-Python process and can also be called directly on an existing run directory.
+Hardware and analysis packages are loaded only by the actions that use them.
+Each action can also be run directly on a saved dataset.
 """
 
 from __future__ import annotations
@@ -18,11 +18,11 @@ import sys
 _ACTIONS = {"data_analysis": "optidaq.analysis.analyze_run"}
 
 
-def _action_names(value) -> list[str]:
+def _action_names(value, allowed=_ACTIONS) -> list[str]:
     if not isinstance(value, list):
         raise ValueError("postprocess.actions must be a list")
-    if any(not isinstance(name, str) or name not in _ACTIONS for name in value):
-        raise ValueError("postprocess.actions supports only: %s" % ", ".join(_ACTIONS))
+    if any(not isinstance(name, str) or name not in allowed for name in value):
+        raise ValueError("postprocess.actions supports only: %s" % ", ".join(allowed))
     if len(set(value)) != len(value):
         raise ValueError("postprocess.actions must not contain duplicate names")
     return list(value)
@@ -94,12 +94,24 @@ def run_after_collection(run_dir, actions, *, completed: bool) -> list[dict]:
     A cancellation is recorded and re-raised. Other action errors are reported
     and returned, so they cannot undo or relabel the acquisition result.
     """
-    names = _action_names(actions)
+    names = _action_names(actions, (*_ACTIONS, "cam2_mip"))
     if not names:
         return []
     run = Path(run_dir).resolve()
     results = []
     for name in names:
+        if name == "cam2_mip":
+            result = {"action": name, "status": "skipped", "error": None}
+            if completed:
+                try:
+                    from optidaq.analysis.cam2_mip import write_cam2_mip
+                    result["path"] = str(write_cam2_mip(run))
+                    result["status"] = "success"
+                except Exception as exc:
+                    result.update(status="failed", error=str(exc))
+            print(f"After collection: {name} {result['status']}", result.get("error") or "", flush=True)
+            results.append(result)
+            continue
         out = run / name
         result = {"action": name, "status": "running", "started_utc": _now(),
                   "finished_utc": None, "returncode": None, "error": None}

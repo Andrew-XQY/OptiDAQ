@@ -12,7 +12,58 @@ import importlib
 import math
 import time
 import traceback
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping
+
+
+def camera_setting_for_alias(
+    alias: str,
+    camera_setting: Mapping[str, Any],
+    camera_aliases: Iterable[str],
+) -> dict[str, Any]:
+    if "default" in camera_setting or "per_camera" in camera_setting:
+        default = camera_setting.get("default", {})
+        per_camera = camera_setting.get("per_camera", {})
+        if not isinstance(default, Mapping):
+            raise RuntimeError("camera_setting.default must be an object")
+        if not isinstance(per_camera, Mapping):
+            raise RuntimeError("camera_setting.per_camera must be an object")
+        specific = per_camera.get(alias, {})
+        if not isinstance(specific, Mapping):
+            raise RuntimeError(
+                "camera_setting.per_camera.%s must be an object" % alias
+            )
+        merged = {
+            key: value
+            for key, value in default.items()
+            if not str(key).startswith("_")
+        }
+        merged.update(
+            {
+                key: value
+                for key, value in specific.items()
+                if not str(key).startswith("_")
+            }
+        )
+        return merged
+
+    alias_keys = set(camera_aliases).intersection(camera_setting)
+    if alias_keys:
+        if alias not in camera_setting:
+            raise RuntimeError("camera_setting missing camera %s" % alias)
+        specific = camera_setting[alias]
+        if not isinstance(specific, Mapping):
+            raise RuntimeError("camera_setting.%s must be an object" % alias)
+        return {
+            key: value
+            for key, value in specific.items()
+            if not str(key).startswith("_")
+        }
+
+    return {
+        key: value
+        for key, value in camera_setting.items()
+        if not str(key).startswith("_")
+    }
 
 
 def _adapter():

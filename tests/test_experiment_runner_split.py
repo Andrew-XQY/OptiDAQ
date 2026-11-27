@@ -80,12 +80,18 @@ def test_lab_camera_only_mode_remains_available(runners):
     assert runner.postprocess_config(cfg)["actions"] == []
 
 
+def test_v1_lab_runner_rejects_v2_before_hardware(runners):
+    example = ROOT / "configs" / "experiment_lab_v2.example.json"
+    with pytest.raises(ValueError, match="experiment_lab_v2.py"):
+        runners["lab"].load_config(example)
+
+
 def test_checked_in_motor_profile_routes_to_coordinated_lab_runner(runners, monkeypatch):
     from optidaq.daq import lab_motor_run
     from optidaq.actuators.motor_point_raster import make_motor_raster_plan
 
     runner = runners["lab"]
-    config_path = ROOT / "configs" / "experiment_lab_motor_raster.json"
+    config_path = ROOT / "configs" / "experiment_lab_motor_raster.example.json"
     config = runner.load_config(config_path)
     assert runner.actuator_mode(config) == "motor_raster"
     assert config["output"]["png"]["pairing"] == "capture_id"

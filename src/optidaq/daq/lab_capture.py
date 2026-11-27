@@ -33,9 +33,9 @@ def validate_capture_config(cfg):
     if cfg["tap"].get("mode") != "subscribe" or cfg["tap"].get("subscribe_selector") != "SPS.USER.ALL":
         raise ValueError("lab point capture requires subscribe mode with SPS.USER.ALL")
     if cfg["scan"].get("frames_per_point") != 1:
-        raise ValueError("lab motor raster requires one paired sample per position")
+        raise ValueError("point acquisition requires exactly one paired sample per actuator step")
     if cfg.get("postprocess", {}).get("actions"):
-        raise ValueError("motor raster uses capture-ID finalization; DMD-only analysis actions must be empty")
+        raise ValueError("point acquisition expects postprocess.actions to be handled by the experiment runner")
     for key in ("guard_s", "pair_tolerance_ms", "max_frame_age_s"):
         value = capture.get(key)
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:

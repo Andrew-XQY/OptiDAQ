@@ -10,7 +10,6 @@ Beam-time raw acquisition is in experiment_v1.py.
 from __future__ import annotations
 
 import argparse
-from collections.abc import Mapping as MappingABC
 import json
 from pathlib import Path
 import re
@@ -24,18 +23,19 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from optidaq.after_collection import configured_actions, run_after_collection
-from optidaq.actuators.dmd_pattern_scan import DmdPatternScanController, DmdPoint, validate_dmd_config
-from optidaq.actuators.noop import NoopActuatorController, NoopPoint, make_noop_plan
+from optidaq.actuators.dmd_pattern_scan import DmdPatternScanController, DmdPoint
+from optidaq.actuators.noop import NoopActuatorController, NoopPoint
 from optidaq.daq.actuator_events import EVENT_LOG_FILENAME, append_actuator_event, write_actuator_frame_index
+from optidaq.daq.lab_config import actuator_mode, validate_config_minimal
 from optidaq.daq.contracts import Problem
 from optidaq.daq.engine import run_engine
 from optidaq.daq.pipeline import DAQPipeline
 from optidaq.daq.preflight import make_write_access_check, run_preflight
 from optidaq.daq.run_store import build_raw_spec, create_run_dir, write_resolved_config
-from optidaq.daq.save_backends import make_save_backend, output_format, png_mode
+from optidaq.daq.save_backends import make_save_backend, png_mode
 from optidaq.daq.sync_tools import (
     pulse_id_candidate_fields, tap_capture_mode, tap_poll_interval_s,
-    validate_poll_rate, validate_tap_stamp_sources,
+    validate_tap_stamp_sources,
 )
 from optidaq.daq.watchdog import CounterFreezeWatchdog
 from optidaq.data.png_io import write_png_gray
@@ -107,55 +107,10 @@ def request_stop(signum: int, frame: object) -> None:
 def load_config(path: Path) -> dict:
     with open(path, "r", encoding="utf-8") as handle:
         cfg = json.load(handle)
+    if cfg.get("experiment_version") == "2.0":
+        raise ValueError("Use experiment_lab_v2.py for a V2 lifecycle config")
     validate_config_minimal(cfg)
     return cfg
-
-
-def actuator_mode(cfg: Mapping[str, Any]) -> str:
-    actuator = cfg.get("actuator", {})
-    if isinstance(actuator, str):
-        mode = actuator
-    elif isinstance(actuator, MappingABC):
-        mode = actuator.get("mode", "dmd")
-    else:
-        raise RuntimeError("actuator must be an object or string")
-    mode = str(mode).lower()
-    if mode in ("dmd", "dmd_pattern_scan"):
-        return "dmd"
-    if mode in ("motor_raster", "motor_point_raster"):
-        return "motor_raster"
-    if mode in ("none", "noop", "no_op", "dummy", "external", "external_actuator"):
-        return "noop"
-    raise RuntimeError("experiment_lab_v1 supports motor_raster, dmd and noop")
-
-
-def validate_config_minimal(cfg: Mapping[str, Any]) -> None:
-    if output_format(cfg) != "png":
-        raise RuntimeError("experiment_lab_v1 requires output.format=png; use experiment_v1 for raw acquisition")
-    png_mode(cfg)
-    mode = actuator_mode(cfg)
-    for section in ("run", "rbac", "cameras", "tap", "scan", "writer", "camera_setting", "sync"):
-        if section not in cfg:
-            raise RuntimeError("config missing section %r" % section)
-    if not cfg["cameras"]:
-        raise RuntimeError("config cameras must not be empty")
-    if float(cfg["scan"]["trigger_hz"]) <= 0:
-        raise RuntimeError("scan.trigger_hz must be positive")
-    if int(cfg["scan"]["frames_per_point"]) <= 0:
-        raise RuntimeError("scan.frames_per_point must be positive")
-    if float(cfg["scan"]["point_timeout_s"]) <= 0:
-        raise RuntimeError("scan.point_timeout_s must be positive")
-    if mode == "motor_raster":
-        from optidaq.daq.lab_motor_run import validate_motor_lab_config
-        validate_motor_lab_config(cfg)
-        return
-    if mode == "dmd":
-        if "dmd" not in cfg:
-            raise RuntimeError("config missing section 'dmd'")
-        validate_dmd_config(cfg["dmd"])
-    else:
-        make_noop_plan(cfg)
-    validate_poll_rate(cfg["scan"], cfg["tap"], cfg["sync"])
 
 
 def file_list(run_dir: Path) -> list:
