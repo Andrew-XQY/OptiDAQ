@@ -205,7 +205,7 @@ def bench_lock(cfg):
         except BlockingIOError as exc:
             raise RuntimeError("An acquisition owns the optical bench") from exc
         # Legacy interactive tools do not participate in the file lock.
-        markers = {'experiment_lab_v1.py', 'dmd_control.py', 'motor_control.py',
+        markers = {'experiment_lab_v1.py', 'dmd_control.py',
                    'camera_preview.py', 'camera_area_magnifier.py', 'run_night.py',
                    'preflight.py', 'night_queue.py', 'run_camera_study.py'}
         for line in subprocess.check_output(['ps', '-eo', 'pid=,comm=,args='], text=True).splitlines():
