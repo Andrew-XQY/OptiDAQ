@@ -158,6 +158,21 @@ def acquire(cfg, path, lifecycle, bench):
     return run_paired_lab(cfg, path, lifecycle=lifecycle, projector=projector)
 
 
+def _geometry_settings(cfg, bench):
+    """Identify compatible survey settings at bench entry, before either ROI changes."""
+    pre = cfg["preflight"]
+    cameras = {
+        cam: {k: v for k, v in cfg["camera_setting"][cam].items() if k not in ("cameraExposureTimeUs", "cameraGain")}
+        for cam in cfg["cameras"]
+    }
+    return deepcopy((
+        {key: value for key, value in pre.items() if key not in ("saturation", "_comment")},
+        pre.get("saturation", {}).get("cam1_fallback_us", []),
+        cfg["motors"], cfg["dmd"]["device"], cameras, bench.cameras,
+        bench.original_geom, bench.original, bench.rois,
+    ))
+
+
 def run(recipe, path, *, dataset=None, only=None, override_reason=None):
     plans = dataset_plans(recipe)
     if dataset is not None:
@@ -181,18 +196,23 @@ def run(recipe, path, *, dataset=None, only=None, override_reason=None):
             raise ValueError("The session and published datasets must share a filesystem for atomic publication")
     print(f"Session: {batch}", flush=True)
     post_errors = []
-    with bench_lock(recipe):
+    with bench_lock(recipe) as stopped_displays:
         confirmed = False
+        previous = None
         for name, (cfg, actions) in plans.items():
             session = batch / name
             session.mkdir()
             receipt_path = session / "preflight.json"
             record = {"experiment_version": "2.0", "dataset": name, "requested_config": recipe}
+            if stopped_displays:
+                record["manual_dmd_pids_stopped_at_batch_start"] = stopped_displays
             bench = None
             try:
                 with open_bench(cfg, confirmed=confirmed) as bench:
                     confirmed = True
-                    checks = run_optical_preflight(bench, cfg, only=selected, override_reason=override_reason)
+                    settings = _geometry_settings(cfg, bench)
+                    warm = {"prior_geometry": previous[1]} if previous and previous[0] == settings else {}
+                    checks = run_optical_preflight(bench, cfg, only=selected, override_reason=override_reason, **warm)
                     outcome = "OVERRIDDEN" if checks.get("saturation_override") else "PASS"
                     record.update(preflight=checks, preflight_status=outcome, status=outcome)
                     save_receipt(receipt_path, record)
@@ -242,6 +262,14 @@ def run(recipe, path, *, dataset=None, only=None, override_reason=None):
                 for result in record["postprocess"]:
                     if result["status"] != "success":
                         post_errors.append(f"{name}: {result.get('error')}")
+                previous = None
+                if (outcome == "PASS" and checks.get("registration", {}).get("passed")
+                        and checks.get("cam1_fibre_roi", {}).get("passed") and "cam2_field_roi" in checks
+                        and all(item["status"] == "success" for item in record["postprocess"])):
+                    previous = settings, deepcopy({
+                        "dataset": name, "rois": checks["rois"], "corner_counts": checks["corner_counts"],
+                        "laser_center": {"command": checks["laser_center"]["command"]},
+                    })
     if post_errors:
         raise RuntimeError("Acquisition complete; postprocessing failed: " + ", ".join(post_errors))
     return batch if only is not None else output

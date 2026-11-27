@@ -85,6 +85,7 @@
   },
   "preflight": {
     "bench": {
+      "stop_manual_dmd": true,
       "park_counts": {
         "x": 30000,
         "y": 0

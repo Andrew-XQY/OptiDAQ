@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import signal
 import subprocess
+from tempfile import NamedTemporaryFile
 import time
 
 import numpy as np
@@ -29,6 +30,8 @@ def _xy(counts):
 def validate_bench(cfg):
     """Check the optical setup without importing PyDA or connecting to equipment."""
     options = cfg['preflight']['bench']
+    if type(options.get('stop_manual_dmd', True)) is not bool:
+        raise ValueError('preflight.bench.stop_manual_dmd must be a boolean')
     center = _xy(cfg['motors']['reference_counters'])
     park = _xy(options['park_counts'])
     waypoint = _xy(options['waypoint_counts'])
@@ -194,6 +197,34 @@ def _camera_geometry(daq, client, device):
                 binning=[int(applied['acqCameraBinning' + name]) for name in ('Hor', 'Ver')])
 
 
+_DMD_DISPLAYS = (
+    'experiments/dmd_control', 'tests/dmd_show_png_left_half',
+    'tests/dmd_show_random_sgm', 'tests/dmd_show_sliding_blocks',
+)
+# Match the Python entry point, including the legacy CLEAR2026 checkout. A
+# collector that imports a display module or names one in its arguments is separate.
+_display_scripts = '|'.join(_DMD_DISPLAYS)
+_display_modules = '|'.join(path.replace('/', '[.]') for path in _DMD_DISPLAYS)
+_display_directories = {Path(path).name + '.py': Path(path).parent.name for path in _DMD_DISPLAYS}
+_display_basenames = '|'.join(Path(path).name for path in _DMD_DISPLAYS)
+_DMD_DISPLAY_PATTERN = (
+    r'([^[:space:]]*/)?python([0-9]+([.][0-9]+)*)?[[:space:]]+'
+    r'(-[BuEIOPsS]+[[:space:]]+)*'
+    rf'(([^[:space:]]*/)?({_display_scripts})[.]py|([.]/)?({_display_basenames})[.]py'
+    rf'|-m[[:space:]]+({_display_modules}))'
+    r'([[:space:]].*)?'
+)
+
+
+def _manual_dmd_processes(*command):
+    """Use the same current-user, whole-command match to identify, interrupt and recheck displays."""
+    result = subprocess.run([*command, '-u', str(os.getuid()), '-fx', _DMD_DISPLAY_PATTERN],
+                            capture_output=True, text=True)
+    if result.returncode not in (0, 1):  # procps returns 1 when nothing matches.
+        raise RuntimeError(f"DMD display check failed ({command[0]}): {result.stderr.strip()}")
+    return sorted(int(pid) for pid in result.stdout.split())
+
+
 @contextmanager
 def bench_lock(cfg):
     """Own the bench across preflight, acquisition, and restoration."""
@@ -204,17 +235,51 @@ def bench_lock(cfg):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise RuntimeError("An acquisition owns the optical bench") from exc
-        # Legacy interactive tools do not participate in the file lock.
-        markers = {'experiment_lab_v1.py', 'dmd_control.py',
+        # Classify competing users of the bench before interrupting a manual display.
+        candidates = set(_manual_dmd_processes('pgrep'))
+        displays = []
+        markers = {'experiment_lab_v1.py',
                    'camera_preview.py', 'camera_area_magnifier.py', 'run_night.py',
                    'preflight.py', 'night_queue.py', 'run_camera_study.py'}
+        markers.update(_display_directories)
+        markers.update(path.replace('/', '.') for path in _DMD_DISPLAYS)
         for line in subprocess.check_output(['ps', '-eo', 'pid=,comm=,args='], text=True).splitlines():
             parts = line.strip().split(None, 2)
             if len(parts) == 3 and int(parts[0]) != os.getpid() and 'python' in Path(parts[1]).name.lower():
                 scripts = [arg for arg in parts[2].split()[1:] if not arg.startswith('-')]
-                if scripts and Path(scripts[0]).name in markers:
+                if int(parts[0]) in candidates:
+                    script = str(Path(scripts[0]))
+                    if script in _display_directories:
+                        # Resolve a bare filename against its own working directory.
+                        try:
+                            cwd = Path(os.readlink(f'/proc/{parts[0]}/cwd'))
+                        except FileNotFoundError:
+                            if Path('/proc/self').is_dir() and not Path(f'/proc/{parts[0]}').exists():
+                                continue
+                            raise RuntimeError(f"Cannot verify working directory for {script}") from None
+                        if cwd.name != _display_directories[script]:
+                            raise RuntimeError(f"Unrecognized manual DMD tool location: {cwd / script}")
+                    displays.append(int(parts[0]))
+                elif scripts and Path(scripts[0]).name in markers:
                     raise RuntimeError(f"Close the active bench tool {Path(scripts[0]).name} first")
-        yield
+        if displays:
+            displays.sort()
+            if not cfg['preflight']['bench'].get('stop_manual_dmd', True):
+                raise RuntimeError(f"Manual DMD display active (PIDs {displays}); stop it before preflight")
+            print(f"Stopping manual DMD display (PIDs {displays})...", flush=True)
+            for pid in displays:
+                # Restrict the signal to the checked PID as well as its owner and command.
+                with NamedTemporaryFile(mode='w') as pidfile:
+                    pidfile.write(f'{pid}\n')
+                    pidfile.flush()
+                    _manual_dmd_processes('pkill', '-INT', '-F', pidfile.name)
+            deadline = time.monotonic() + 10
+            while remaining := _manual_dmd_processes('pgrep'):
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(f"Manual DMD display still active after 10 s (PIDs {remaining})")
+                time.sleep(0.2)
+            print("Manual DMD display stopped.", flush=True)
+        yield displays
 
 
 class LabBench:

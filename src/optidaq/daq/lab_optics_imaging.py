@@ -228,6 +228,16 @@ class SurveyBoundary(ValueError):
         super().__init__(f"{reason} ({', '.join(self.sides)})")
 
 
+class FibreCropAdjustment(ValueError):
+    """Reimage Cam1 on this enlarged hardware ROI before accepting the fit."""
+
+    def __init__(self, roi_xywh, sides, clearance):
+        self.roi_xywh = roi_xywh
+        self.sides = tuple(sides)
+        super().__init__(f"Cam1 needs more room on {', '.join(sides)} "
+                         f"(minimum clearance {min(clearance):.1f} px). Remeasure {roi_xywh}.")
+
+
 def expand_survey(roi, window, sides, *, to_limit=False, step_px=None):
     """Expand only measured sides, inside the live native window and on its ROI grid."""
     if not sides or not set(sides).issubset(SIDES):
@@ -284,7 +294,7 @@ def _check_frame(image, roi):
         raise ValueError(f"Invalid frame for native survey ROI {roi}")
 
 
-def _enclose(bounds, survey_roi, margin):
+def _enclose(bounds, survey_roi, margin, *, fit_allowance=None):
     bounds = np.asarray(bounds, dtype=float)
     origin = np.asarray(survey_roi[:2])
     end = origin + survey_roi[2:]
@@ -292,6 +302,10 @@ def _enclose(bounds, survey_roi, margin):
         raise ValueError(f"Invalid optical bounds {bounds}")
     lo = (np.floor((bounds[:2] - margin) / 8) * 8).astype(int)
     hi = (np.ceil((bounds[2:] + margin) / 8) * 8).astype(int)
+    if fit_allowance is not None:
+        # An edge exactly on the fit uncertainty is not a verified clear edge.
+        lo -= 8 * (bounds[:2] - lo <= fit_allowance)
+        hi += 8 * (hi - bounds[2:] <= fit_allowance)
     if (lo < origin).any() or (hi > end).any():
         raise ValueError(
             f"Optical support {bounds.round(1).tolist()} plus {margin:g} px "
@@ -300,9 +314,13 @@ def _enclose(bounds, survey_roi, margin):
     return [*lo.tolist(), *(hi - lo).tolist()]
 
 
-def fibre(full, roi, margin_px, *, verify_only=False):
+def fibre(full, roi, margin_px, *, verify_only=False, survey_roi=None):
     """Measure the five-site fibre envelope at three thresholds using the prior 16-pixel grid."""
     _check_frame(full, roi)
+    if survey_roi is not None:
+        x, y, w, h = roi
+        if min(margins([x, y, x + w, y + h], survey_roi)) < 0:
+            raise ValueError(f"Cam1 ROI {roi} lies outside the measured survey {survey_roi}")
     # The historical routine bins on a 16-pixel grid. Pad only the
     # last partial bin, then repeat the clearance and border checks on real pixels.
     width, height = roi[2:]
@@ -322,18 +340,33 @@ def fibre(full, roi, margin_px, *, verify_only=False):
         full[-3:].mean(axis=0),
     )
     peak = [float(np.pad(v, (0, -len(v) % 8), mode="edge").reshape(-1, 8).mean(axis=1).max()) for v in strips]
-    touches = any(v >= fitted["threshold_fits"][0]["threshold_dn"] for v in peak)
+    lit_edges = [v >= fitted["threshold_fits"][0]["threshold_dn"] for v in peak]
+    touches = any(lit_edges)
     clearance = margins(bounds, roi)
-    after_allowance = min(clearance) - fitted["fit_allowance_px"]
+    allowance = fitted["fit_allowance_px"]
+    after_allowance = min(clearance) - allowance
+    if verify_only and survey_roi is not None:
+        # Per edge, the configured margin is inclusive and fit uncertainty is strict.
+        # An illuminated edge always needs at least one more hardware increment.
+        steps = []
+        for gap, illuminated in zip(clearance, lit_edges):
+            margin_steps = int(np.ceil((margin_px - gap) / 8))
+            uncertainty_steps = int(np.floor((allowance - gap) / 8)) + 1
+            steps.append(max(margin_steps, uncertainty_steps, 1 if illuminated else 0))
+        if any(steps):
+            x, y, w, h = roi
+            expanded = [x - 8 * steps[0], y - 8 * steps[1], x + w + 8 * steps[2], y + h + 8 * steps[3]]
+            proposed = _enclose(expanded, survey_roi, 0)
+            raise FibreCropAdjustment(proposed, [side for side, count in zip(SIDES, steps) if count], clearance)
     if touches or after_allowance <= 0:
         raise ValueError(
             f"Cam1 fibre is truncated or too close to a survey edge "
             f"(clearance {min(clearance):.1f} px, border support {touches})"
         )
-    margin = max(margin_px, fitted["fit_allowance_px"])
+    margin = max(margin_px, allowance)
     if verify_only and min(clearance) < margin_px:
         raise ValueError(f"Applied Cam1 crop has {min(clearance):.1f} px clearance, needs {margin_px} px")
-    proposed = list(roi) if verify_only else _enclose(bounds, roi, margin)
+    proposed = list(roi) if verify_only else _enclose(bounds, roi, margin, fit_allowance=allowance)
     fitted.update(
         bounds_sensor_xyxy=bounds,
         roi_xywh=proposed,

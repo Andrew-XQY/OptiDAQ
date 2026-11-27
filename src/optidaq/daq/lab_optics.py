@@ -106,19 +106,26 @@ def _field(bench):
     return imaging.field(white, flat, bench.rois["cam2"], exposure_us=bench.field_exposure_us)
 
 
-def _sample_sites(bench, targets, exposure_us, *, need_spots, need_fibre, saturation=None, fibre=None):
-    """Acquire one matched dark and five laser sites. Discard stacks after reducing them."""
+def _sample_sites(bench, targets, exposure_us, *, need_spots, need_fibre, saturation=None, fibre=None,
+                  keep_frames=False, dark=None):
+    """Measure the five sites; retain raw frames only for grading the same applied crop."""
     bench.validate_targets(targets)
-    dark = bench.laser_dark(cam1_exposure_us=exposure_us)
-    result = {"sites": {}, "readbacks": {}, "saturation": {}}
+    if dark is None:
+        dark = bench.laser_dark(cam1_exposure_us=exposure_us)
+    result = {"sites": {}, "readbacks": {}, "saturation": {}, "dark": dark}
+    if keep_frames:
+        result.update(frames={}, exposure_us=exposure_us,
+                      rois={cam: list(roi) for cam, roi in bench.rois.items()})
     envelope = None
     for name in ("center", *reg.CORNERS):
         lit, actual = bench.laser(name, targets[name])
         result["readbacks"][name] = actual
+        if keep_frames:
+            result["frames"][name] = lit
         if name == "center":
             dock = imaging.parked_laser(dark["cam2"], lit["cam2"], bench.rois["cam2"])
             if not dock["passed"]:
-                raise ValueError(f"Cam2 laser dock isolation check failed: {dock}")
+                raise _DockIsolationError(f"Cam2 laser dock isolation check failed: {dock}")
             result["dock"] = dock
         if saturation is not None:
             result["saturation"][name] = _grade(lit, dark, bench.rois, fibre, saturation)
@@ -134,6 +141,10 @@ def _sample_sites(bench, targets, exposure_us, *, need_spots, need_fibre, satura
             envelope = image if envelope is None else np.maximum(envelope, image, out=envelope)
     result["envelope"] = envelope
     return result
+
+
+class _DockIsolationError(ValueError):
+    """Source isolation must hold before continuing with any laser measurement."""
 
 
 class _Cam1Clip(ValueError):
@@ -157,7 +168,7 @@ def _grade(lit, dark, rois, fibre, policy):
     return checks
 
 
-def _calibrate(bench, field, targets, first, exposure_us, policy):
+def _calibrate(bench, field, targets, first, exposure_us, policy, *, need_fibre):
     """Use two measured motor axes, then reimage every new command before accepting it."""
     latest = first
     history = []
@@ -206,11 +217,10 @@ def _calibrate(bench, field, targets, first, exposure_us, policy):
                 bench.validate_targets(probes)
                 for target in probes.values():
                     reg.require_inside_probe(target, first["readbacks"])
-                dark = bench.laser_dark(cam1_exposure_us=exposure_us)
                 for name, target in probes.items():
                     lit, actual[name] = bench.laser("local-" + name, target)
                     local_sites[name] = imaging.spot(
-                        imaging.corrected(lit["cam2"], dark["cam2"]), bench.rois["cam2"]
+                        imaging.corrected(lit["cam2"], first["dark"]["cam2"]), bench.rois["cam2"]
                     )
                 command = reg.corrected_center(
                     measured,
@@ -229,7 +239,10 @@ def _calibrate(bench, field, targets, first, exposure_us, policy):
                 if not (adjust_center and len(history) == 1):
                     raise
         targets = updated
-        latest = _sample_sites(bench, targets, exposure_us, need_spots=True, need_fibre=False)
+        # Laser mode, ROI and exposure stay fixed for this uninterrupted survey.
+        first.pop("envelope", None)
+        latest = _sample_sites(bench, targets, exposure_us, need_spots=True, need_fibre=need_fibre,
+                               dark=first["dark"])
 
 
 class _CropDrift(ValueError):
@@ -243,27 +256,64 @@ def _geometry(bench, cfg, selected, exposure_us, survey):
     fibre_needed = "cam1_fibre_roi" in selected
     seed = dict(bench.center)
     targets = {"center": seed, **_probe_counts(cfg)}
-    bench.set_rois(survey)
+    if bench.rois != survey:
+        bench.set_rois(survey)
+    print("Surveying the centre and four corners.", flush=True)
     field = _field(bench) if screen else None
     first = _sample_sites(bench, targets, exposure_us, need_spots=screen, need_fibre=fibre_needed)
     proposed = dict(bench.science_rois)
-    if fibre_needed:
-        margin = pre["cam1_fibre_roi"]["target_margin_px"]
-        proposed["cam1"] = imaging.fibre(first.pop("envelope"), bench.rois["cam1"], margin)["roi_xywh"]
+    history, initial_error = [], None
     latest = first
     if center:
-        policy = pre["laser_center"]
         targets, latest, history, initial_error = _calibrate(
-            bench, field, targets, first, exposure_us, policy
+            bench, field, targets, first, exposure_us, pre["laser_center"], need_fibre=fibre_needed
         )
+    if fibre_needed:
+        margin = pre["cam1_fibre_roi"]["target_margin_px"]
+        proposed["cam1"] = _fibre_crop(latest.pop("envelope"), survey["cam1"], margin)
     if screen:
         # A standalone centre measurement uses the same qualified screen crop.
         margin = pre.get("cam2_field_roi", {}).get("target_margin_px", 8)
         proposed["cam2"] = imaging.screen_roi(field, latest["sites"], bench.rois["cam2"], margin)
+    del first, latest  # Release survey images before acquiring the native crops.
+    return _verify_geometry(bench, cfg, selected, exposure_us, survey, proposed, targets, history, initial_error)
+
+
+def _fibre_crop(envelope, survey, margin):
+    # The fit bins relative to the crop origin. Check the proposed grid on
+    # the wide image before spending another motor pass on actual readback.
+    crop = imaging.fibre(envelope, survey, margin)["roi_xywh"]
+    while True:
+        x, y, w, h = crop
+        dx, dy = x - survey[0], y - survey[1]
+        try:
+            imaging.fibre(envelope[dy : dy + h, dx : dx + w], crop, margin, verify_only=True, survey_roi=survey)
+            return crop
+        except imaging.FibreCropAdjustment as exc:
+            crop = exc.roi_xywh  # Strictly expands inside the finite surveyed window.
+        except ValueError:
+            # Only a real exposure on the applied crop can disqualify the wide fit.
+            return crop
+
+
+def _verify_geometry(bench, cfg, selected, exposure_us, survey, proposed, targets, history, initial_error):
+    pre = cfg["preflight"]
+    center = "laser_center" in selected
+    screen = center or "cam2_field_roi" in selected
+    fibre_needed = "cam1_fibre_roi" in selected
+    policy = pre.get("laser_center")
+    keep_frames = ("saturation" in selected and actuator_mode(cfg) == "motor_raster"
+                   and exposure_us == _science_profile(cfg)["cam1"]["exposure_us"])
+    cropped = None
     for attempt in range(3):
+        print(f"Verifying applied sensor crops: {proposed}", flush=True)
         bench.set_rois(proposed)
         try:
-            result, final, cropped = _check_crop(bench, pre, screen, fibre_needed, targets, exposure_us)
+            if screen and cropped is None:
+                cropped = _field(bench)
+            result, final = _check_crop(
+                bench, pre, cropped, fibre_needed, survey["cam1"], targets, exposure_us, keep_frames
+            )
             if center:
                 measured = reg.assess(
                     cropped,
@@ -281,14 +331,25 @@ def _geometry(bench, cfg, selected, exposure_us, survey):
                         raise _CropDrift(reg.failure_reason(measured))
                     raise ValueError("Final Cam2 crop: " + reg.failure_reason(measured))
             break
+        except imaging.FibreCropAdjustment as exc:
+            if attempt == 2:
+                raise
+            print(str(exc), flush=True)
+            proposed["cam1"] = exc.roi_xywh
         except imaging.SurveyBoundary as exc:
             if attempt == 2:
                 raise
-            proposed["cam2"] = imaging.expand_survey(proposed["cam2"], survey["cam2"], exc.sides, step_px=8)
+            try:
+                proposed["cam2"] = imaging.expand_survey(proposed["cam2"], survey["cam2"], exc.sides, step_px=8)
+            except ValueError:
+                raise exc
+            cropped = None  # The DMD reference must match the new Cam2 crop.
+    if keep_frames:
+        result["_laser_sample"] = final
     if center:
         result["laser_center"] = {
-            "seed_counts": seed,
-            "initial_error_px": initial_error,
+            "seed_counts": dict(bench.center) if initial_error is not None else dict(targets["center"]),
+            "initial_error_px": initial_error if initial_error is not None else measured["center_error_px"],
             "attempts": history,
             "command": targets["center"],
             "readback": final["readbacks"]["center"],
@@ -302,19 +363,18 @@ def _geometry(bench, cfg, selected, exposure_us, survey):
     return result, targets
 
 
-def _check_crop(bench, pre, screen, fibre_needed, targets, exposure_us):
-    cropped = None
-    final = _sample_sites(bench, targets, exposure_us, need_spots=screen, need_fibre=fibre_needed)
+def _check_crop(bench, pre, cropped, fibre_needed, cam1_survey, targets, exposure_us, keep_frames):
+    final = _sample_sites(bench, targets, exposure_us, need_spots=cropped is not None,
+                          need_fibre=fibre_needed, keep_frames=keep_frames)
     result = {"rois": dict(bench.rois), "dock": final["dock"]}
     if fibre_needed:
         result["cam1_fibre_roi"] = imaging.fibre(
             final.pop("envelope"),
             bench.rois["cam1"],
             pre["cam1_fibre_roi"]["target_margin_px"],
-            verify_only=True,
+            verify_only=True, survey_roi=cam1_survey,
         )
-    if screen:
-        cropped = _field(bench)
+    if cropped is not None:
         # Check that the field and all observed spots still lie inside the applied crop.
         boxes = [
             cropped["bounds_sensor_xyxy"],
@@ -335,7 +395,7 @@ def _check_crop(bench, pre, screen, fibre_needed, targets, exposure_us):
         ]
         if tight:
             raise imaging.SurveyBoundary("Applied Cam2 crop misses the configured field/spot margin", tight)
-    return result, final, cropped
+    return result, final
 
 
 def _science_profile(cfg):
@@ -354,10 +414,29 @@ def _exposures(nominal, preflight):
     ]
 
 
-def _survey(bench, cfg, selected, survey):
+def _survey(bench, cfg, selected, survey, *, prior_geometry=None):
     pre = cfg["preflight"]
     nominal = pre["bench"]["laser_profile"]["cam1"]["exposure_us"]
     trials = _exposures(nominal, pre)
+    if prior_geometry is not None:
+        print(f"Rechecking geometry from {prior_geometry['dataset']} on the bench.", flush=True)
+        rois = dict(prior_geometry["rois"])
+        targets = {"center": prior_geometry["laser_center"]["command"], **prior_geometry["corner_counts"]}
+        try:
+            for cam, (x, y, w, h) in rois.items():
+                if min(imaging.margins([x, y, x + w, y + h], survey[cam])) < 0:
+                    raise ValueError(f"Previous {cam} crop extends beyond this survey")
+            result, targets = _verify_geometry(bench, cfg, selected, nominal, survey, rois, targets, [], None)
+            if result["laser_center"]["residual_px"] > pre["laser_center"]["aim_px"]:
+                raise _CropDrift("Previous laser command misses the configured centre aim")
+        except _DockIsolationError:
+            raise
+        except ValueError as exc:
+            print(f"Previous geometry needs a fresh survey: {exc}", flush=True)
+        else:
+            result["geometry_seed_dataset"] = prior_geometry["dataset"]
+            result["geometry_cam1_exposure_us"] = nominal
+            return result, targets
     for exposure_us in trials:
         drift_retries = 0
         expansions = 0
@@ -384,17 +463,18 @@ def _survey(bench, cfg, selected, survey):
                 expansions += 1
 
 
-def run_optical_preflight(bench, cfg, *, only=None, override_reason=None):
+def run_optical_preflight(bench, cfg, *, only=None, override_reason=None, prior_geometry=None):
     """Measure selected checks with the caller's locked, source-isolated bench."""
     selected = validate_optics(cfg, only, override_reason)
     pre = cfg["preflight"]
     survey = {cam: list(roi) for cam, roi in bench.rois.items()}
     if any(name != "saturation" for name in selected):
-        result, targets = _survey(bench, cfg, selected, survey)
+        result, targets = _survey(bench, cfg, selected, survey, prior_geometry=prior_geometry)
     else:
         bench.set_rois(bench.science_rois)
         result = {"rois": dict(bench.rois)}
         targets = {"center": dict(bench.center), **(_probe_counts(cfg) or {})}
+    final_sample = result.pop("_laser_sample", None)
     result["checks"] = selected
     if "saturation" not in selected:
         return result
@@ -406,7 +486,14 @@ def run_optical_preflight(bench, cfg, *, only=None, override_reason=None):
     nominal = profile["cam1"]["exposure_us"]
     trials = _exposures(nominal, pre) if is_laser else [nominal]
     for exposure_us in trials:
-        if is_laser:
+        if (is_laser and final_sample is not None and final_sample["exposure_us"] == exposure_us
+                and final_sample["rois"] == bench.rois):
+            measurements = {
+                name: _grade(lit, final_sample["dark"], bench.rois, fibre, policy)
+                for name, lit in final_sample["frames"].items()
+            }
+            final_sample = None
+        elif is_laser:
             sample = _sample_sites(
                 bench,
                 targets,

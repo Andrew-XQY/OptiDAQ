@@ -84,7 +84,9 @@ Run only the live laser-centre check:
 python experiments/experiment_lab_v2.py --dataset Laser5 --preflight-only laser_center
 ```
 
-After you confirm the motor coordinates, preflight parks the laser and projects the reference field on Cam2. It then releases the DMD, measures the laser centre and four corner spots, corrects their registration and verifies them on the final crop. The terminal shows the seed, corrected command, encoder readback and Cam2 residual. The example aims for 4 pixels and accepts up to 14 pixels for the centre. The check finishes by docking the laser and restoring the cameras.
+At startup, `preflight.bench.stop_manual_dmd` defaults to `true`. Under the bench lock, V2 sends Ctrl+C to the operator's OptiDAQ manual DMD displays and waits up to ten seconds for them to exit. Set it to `false` to require manual closure.
+
+After you confirm the motor coordinates, preflight verifies that the DMD has stopped, releases its sequence, parks the laser and projects the reference field on Cam2. It then releases the DMD, measures the laser centre and four corner spots, corrects their registration and verifies them on the final crop. The terminal shows the seed, corrected command, encoder readback and Cam2 residual. The example aims for 4 pixels and accepts up to 14 pixels for the centre. The check finishes by docking the laser and restoring the cameras.
 
 Run the full recipe:
 
@@ -92,7 +94,7 @@ Run the full recipe:
 python experiments/experiment_lab_v2.py
 ```
 
-The full preflight also measures the Cam1 fibre ROI, the Cam2 field ROI and clipping at the science settings. Configure margins, clipping limits and Cam1 fallback exposures under `preflight`. A clipping override requires `saturation.allow_override` and `--override-saturation "reason"`. The receipt retains the failed measurements and the reason.
+The full preflight also measures the Cam1 fibre ROI, the Cam2 field ROI and clipping at the science settings. Cam1 uses the corrected positions to fit its crop. A tight edge expands in 8-pixel increments inside the survey and a fresh measurement must confirm the margin. Laser saturation uses the same final frames when the camera settings match. A compatible next dataset in the same batch starts at the previous verified commands and crops, measures the field, centre and four corners again, and checks saturation at its own science settings. Configure margins, clipping limits and Cam1 fallback exposures under `preflight`. A clipping override requires `saturation.allow_override` and `--override-saturation "reason"`. The receipt retains the failed measurements and the reason.
 
 Each published dataset contains `cam1/`, `cam2/`, `dataset.db` and the configured `Cam2 MIP.png`. The SQLite `run_info` row keyed by `resolved_config_json` contains the authored recipe (`lifecycle.requested_config`), measured registration (`lifecycle.preflight`), applied settings (`config`) and device readbacks at acquisition start (`lifecycle.acquisition_readback`). The `acquisition_end_readback` row records the measured ROIs, gains, exposures and motor counters before parking. The `bench_cleanup` row records the final dock readback. Operational receipts and interrupted captures live under the `sessions/` directory in `run.data_root`.
 

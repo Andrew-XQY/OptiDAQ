@@ -1,4 +1,6 @@
 """Offline checks for the optical bench's move/release and qualification boundaries."""
+import os
+import subprocess
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -36,6 +38,98 @@ def test_dock_and_probe_consistently_use_verified_route():
     with pytest.raises(RuntimeError, match='released DMD'):
         bench.move(SEED)
     bench.motor._move.assert_not_called()
+
+
+@pytest.fixture
+def displays(monkeypatch, tmp_path):
+    """Simulate procps filtering against fixture command lines; never signal a process."""
+    uid = os.getuid()
+    fixture = SimpleNamespace(cfg={'preflight': {'bench': {'lock_path': str(tmp_path/'lock')}}},
+                              processes={}, signalled=[], ignore_interrupt=False)
+    original_run = subprocess.run
+
+    def ps(*_args, **_kwargs):
+        return ''.join(f'{pid} python3 {command}\n' for pid, (_, command) in fixture.processes.items())
+
+    def procps(argv, **_kwargs):
+        assert argv[0] in ('pgrep', 'pkill')
+        assert argv[argv.index('-u') + 1] == str(uid)
+        switches = ''.join(arg[1:] for arg in argv[1:-1] if arg.startswith('-'))
+        assert 'x' in switches and 'f' in switches
+        # Use the same POSIX extended-regex and full-line matching as procps.
+        matches = [pid for pid, (owner, cmd) in fixture.processes.items()
+                   if owner == uid and original_run(['grep', '-Exq', '--', argv[-1]], text=True,
+                                                    input=cmd + '\n').returncode == 0]
+        if argv[0] == 'pkill':
+            assert '-INT' in argv or '-SIGINT' in argv
+            from pathlib import Path
+            target_pid = int(Path(argv[argv.index('-F') + 1]).read_text())
+            matches = [pid for pid in matches if pid == target_pid]
+            fixture.signalled.extend(matches)
+            if not fixture.ignore_interrupt:
+                for pid in matches:
+                    del fixture.processes[pid]
+        return subprocess.CompletedProcess(argv, 0 if matches else 1,
+                                           stdout=''.join(f'{pid}\n' for pid in matches), stderr='')
+
+    monkeypatch.setattr(lab.subprocess, 'check_output', ps)
+    monkeypatch.setattr(lab.subprocess, 'run', procps)
+    return fixture
+
+
+def test_bench_stops_manual_displays_and_retains_idle_motor_console(displays):
+    uid = os.getuid()
+    displays.processes = {
+        205: (uid, '/venv/bin/python3 -u /afs/lab/experiments/dmd_control.py --test diamond_cross'),
+        203: (uid, 'python tests/dmd_show_sliding_blocks.py'),
+        204: (uid, 'python tests/dmd_show_random_sgm.py'),
+        202: (uid, 'python tests/dmd_show_png_left_half.py'),
+        206: (uid, 'python experiments/motor_control.py'),
+        207: (uid, 'python archive.py experiments/dmd_control.py'),
+    }
+    with lab.bench_lock(displays.cfg) as stopped:
+        assert stopped == [202, 203, 204, 205]
+        assert set(displays.processes) == {206, 207}
+        assert sorted(displays.signalled) == stopped
+
+
+@pytest.mark.parametrize('folder,allowed', [('experiments', True), ('unrelated', False)])
+def test_bare_dmd_script_uses_its_launch_directory(displays, monkeypatch, folder, allowed):
+    displays.processes[41] = (os.getuid(), 'python -Bu ./dmd_control.py --test checker')
+    monkeypatch.setattr(lab.os, 'readlink', lambda path: f'/lab/repo/{folder}')
+    if allowed:
+        with lab.bench_lock(displays.cfg):
+            assert displays.signalled == [41]
+    else:
+        with pytest.raises(RuntimeError, match='tool location'), lab.bench_lock(displays.cfg):
+            pytest.fail('A same-name script in an unrelated directory must stay untouched.')
+        assert not displays.signalled
+
+
+@pytest.mark.parametrize('blocker', ['disabled', 'foreign', 'collector'])
+def test_bench_holds_before_interrupting_a_preview(displays, blocker):
+    uid = os.getuid()
+    displays.processes[101] = (uid, 'python experiments/dmd_control.py --test white')
+    if blocker == 'disabled':
+        displays.cfg['preflight']['bench']['stop_manual_dmd'] = False
+    elif blocker == 'foreign':
+        displays.processes[102] = (uid + 1, 'python experiments/dmd_control.py --test checker')
+    else:
+        displays.processes[102] = (uid, 'python experiments/experiment_lab_v1.py')
+    with pytest.raises(RuntimeError), lab.bench_lock(displays.cfg):
+        pytest.fail('The blocked preflight must not start.')
+    assert not displays.signalled
+
+
+def test_bench_waits_for_preview_exit_before_starting(displays, monkeypatch):
+    displays.processes[301] = (os.getuid(), 'python experiments/dmd_control.py --test white')
+    displays.ignore_interrupt = True
+    elapsed = []
+    monkeypatch.setattr(lab, 'time', SimpleNamespace(monotonic=lambda: sum(elapsed), sleep=elapsed.append))
+    with pytest.raises((RuntimeError, TimeoutError)), lab.bench_lock(displays.cfg):
+        pytest.fail('The preview still holds the projector.')
+    assert 10 <= sum(elapsed) < 11
+    assert displays.signalled == [301]
 
 
 def test_projector_refuses_qualification_mismatch_before_display(monkeypatch):

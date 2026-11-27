@@ -68,10 +68,15 @@ class LabV2Tests(unittest.TestCase):
         self.cameras = {cam: {"roi_xywh": box, "gain": 1, "exposure_us": 6250} for cam, box in self.rois.items()}
         self.cleanup = {"park_readback": self.recipe["preflight"]["bench"]["park_counts"], "errors": []}
         self.failing_cleanup = False
+        self.window = [0, 0, 1920, 1200]
 
         @contextmanager
         def bench(cfg, *, confirmed):
-            device = Mock(report={"cleanup": {}})
+            device = Mock(
+                report={"cleanup": {}}, cameras={cam: cfg["camera_setting"][cam]["device"] for cam in cfg["cameras"]},
+                rois={cam: self.window[:] for cam in cfg["cameras"]}, original={},
+                original_geom={cam: {"window": self.window[:]} for cam in cfg["cameras"]},
+            )
             device.prepare_acquisition.return_value = {"cameras": self.cameras, "motor_counts": self.actual}
             device.readback.return_value = {"cameras": self.cameras, "motor_counts": {"x": 100, "y": 200}}
             try:
@@ -86,6 +91,7 @@ class LabV2Tests(unittest.TestCase):
         self.bench = self.patched("open_bench", side_effect=bench)
         self.qualify = self.patched("run_optical_preflight", return_value={
             "rois": self.rois, "cam1_exposure_us": 6250,
+            "registration": {"passed": True}, "cam1_fibre_roi": {"passed": True}, "cam2_field_roi": {},
             "laser_center": {"seed_counts": self.seed, "command": self.command, "readback": self.actual,
                              "initial_error_px": 15, "residual_px": 1},
             "corner_counts": self.recipe["preflight"]["laser_center"]["probe_counts"],
@@ -98,10 +104,19 @@ class LabV2Tests(unittest.TestCase):
         return patcher.start()
 
     def test_two_datasets_publish_cleanly_after_one_confirmation(self):
+        fresh = deepcopy(self.qualify.return_value)
+        fresh["laser_center"]["residual_px"] = 2.5
+        self.qualify.side_effect = [self.qualify.return_value, fresh]
         output = v2.run(self.recipe, self.path)
         self.lock.assert_called_once_with(self.recipe)
         self.assertEqual([call.kwargs["confirmed"] for call in self.bench.call_args_list], [False, True])
         names = [d["name"] for d in self.recipe["datasets"]]
+        first, second = self.qualify.call_args_list
+        self.assertNotIn("prior_geometry", first.kwargs)
+        self.assertEqual(second.kwargs["prior_geometry"], {
+            "dataset": names[0], "rois": self.rois, "laser_center": {"command": self.command},
+            "corner_counts": self.recipe["preflight"]["laser_center"]["probe_counts"],
+        })
         self.assertEqual([call.args[0]["run"]["name"] for call in self.acquire.call_args_list], names)
         self.assertEqual(self.recipe, json.loads(self.path.read_text()))
         self.assertEqual({p.name for p in output.iterdir()}, set(names))
@@ -123,6 +138,7 @@ class LabV2Tests(unittest.TestCase):
                     record = resolved["lifecycle"]
                     self.assertEqual(record["requested_config"], self.recipe)
                     self.assertEqual(record["preflight"]["laser_center"]["readback"], self.actual)
+                    self.assertEqual(record["preflight"]["laser_center"]["residual_px"], 1 if name == names[0] else 2.5)
                     self.assertEqual(record["acquisition_readback"]["cameras"], self.cameras)
                     effective = resolved["config"]
                     self.assertEqual(effective["motors"]["reference_counters"], self.command)
@@ -140,6 +156,46 @@ class LabV2Tests(unittest.TestCase):
                 np.testing.assert_array_equal(peak, np.full((8, 8), 1000 + count - 1, dtype=np.uint16))
                 with Image.open(folder / "Cam2 MIP.png") as image:
                     image.verify()
+
+    def test_ineligible_previous_stage_starts_a_fresh_survey(self):
+        self.acquire.side_effect = None
+        self.patched("publish_dataset")
+        self.patched("run_after_collection", return_value=[])
+        for change in ("sensor window", "geometry policy", "incomplete geometry", "saturation override"):
+            with self.subTest(change=change):
+                recipe = deepcopy(self.recipe)
+                first = deepcopy(self.qualify.return_value)
+                if change == "geometry policy":
+                    recipe["datasets"][1]["preflight"]["cam1_fibre_roi"] = {"target_margin_px": 24}
+                elif change == "incomplete geometry":
+                    del first["cam1_fibre_roi"]
+                elif change == "saturation override":
+                    first["saturation_override"] = {"reason": "accepted clipping"}
+
+                def measure(bench, cfg, **kwargs):
+                    if cfg["run"]["name"] == recipe["datasets"][0]["name"]:
+                        if change == "sensor window":
+                            self.window[2] -= 8
+                        return first
+                    return self.qualify.return_value
+
+                self.qualify.side_effect = measure
+                self.qualify.reset_mock()
+                v2.run(recipe, self.path)
+                self.assertTrue(all("prior_geometry" not in call.kwargs for call in self.qualify.call_args_list))
+
+    def test_warm_start_cannot_skip_over_an_overridden_stage(self):
+        self.acquire.side_effect = None
+        self.patched("publish_dataset")
+        self.patched("run_after_collection", return_value=[])
+        self.recipe["datasets"].append({**self.recipe["datasets"][1], "name": "DMD-repeat"})
+        good = self.qualify.return_value
+        self.qualify.side_effect = [good, {**good, "saturation_override": {"reason": "accepted clipping"}}, good]
+        v2.run(self.recipe, self.path)
+        first, second, third = self.qualify.call_args_list
+        self.assertNotIn("prior_geometry", first.kwargs)
+        self.assertEqual(second.kwargs["prior_geometry"]["dataset"], self.recipe["datasets"][0]["name"])
+        self.assertNotIn("prior_geometry", third.kwargs)
 
     def test_standalone_check_releases_bench_without_acquisition(self):
         name = self.recipe["datasets"][0]["name"]
