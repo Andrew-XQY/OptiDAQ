@@ -74,6 +74,7 @@
       "fits": null,
       "samples": null,
       "labels": {"corrected": "Corrected", "decomposed": "Decomposed"},
+      "rows": null,
       "width_in": null,
       "diff_limit": 0.08,
       "marks": true,

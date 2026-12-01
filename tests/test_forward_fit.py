@@ -192,6 +192,16 @@ class PipelineTest(unittest.TestCase):
                                             style={"font_size": 9, "cmap": "magma"})
         pipeline.run(config, steps=[], log=self.quiet)
         self.assertEqual([p.name for p in figures.iterdir()], ["run_1.png"])
+
+        # Two columns with a text at the right of every row and no title above the columns.
+        config["figures"]["samples"].update(labels={"decomposed": "Fit", "MMF2": ""},
+                                            rows=["Screen", "Fibre", "Difference"])
+        pipeline.run(config, steps=[], log=self.quiet)
+        self.assertEqual([p.name for p in figures.iterdir()], ["run_1.png"])
+        config["figures"]["samples"]["rows"] = ["Screen", "Fibre"]
+        with self.assertRaisesRegex(ValueError, "rows needs three texts"):
+            pipeline.run(config, steps=[], log=self.quiet)
+        del config["figures"]["samples"]["rows"]
         with self.assertRaises(FileNotFoundError):
             pipeline.run(config, figures=[], log=self.quiet)
 
@@ -245,6 +255,32 @@ class PipelineTest(unittest.TestCase):
             self.assertIn(block["figure"], pipeline.FIGURES)
             fill(block, fit_samples.DEFAULTS, "figure", required=("source",))
             self.assertIn(block["source"], config["pipeline"])
+
+
+class FigureTest(unittest.TestCase):
+    def test_text_margins_follow_the_font_size(self):
+        x, panel, _, height = fit_samples._layout(3.375, 1, 3)
+        wide_x, wide_panel, _, wide_height = fit_samples._layout(3.375, 1, 3, 1.5)
+        self.assertAlmostEqual(wide_x[0], 1.5 * x[0])
+        self.assertLess(wide_panel, panel)
+        self.assertAlmostEqual((wide_height - 3 * wide_panel) - (height - 3 * panel), 0.5 * (fit_samples.HEAD + 0.23))
+
+    def test_room_for_row_texts_and_no_title(self):
+        _, panel, _, height = fit_samples._layout(3.375, 1, 2)
+        _, small_panel, _, small_height = fit_samples._layout(3.375, 1, 2, side=0.6, titled=False)
+        self.assertAlmostEqual(small_panel, panel - 0.3)
+        self.assertAlmostEqual(small_height, height - 3 * 0.3 - 0.23)
+        self.assertAlmostEqual(fit_samples._text_width(["ab", "abab\nab"], 8.0), fit_samples._text_width(["abab"], 8.0))
+
+    def test_number_goes_to_a_corner_without_light(self):
+        image = np.zeros((40, 40))
+        self.assertEqual(fit_samples._corner(image, 0.5, 0.2), ("left", "top"))
+        image[:8, :20] = 1.0
+        self.assertEqual(fit_samples._corner(image, 0.5, 0.2), ("left", "bottom"))
+        image[-8:, :20] = 1.0
+        self.assertEqual(fit_samples._corner(image, 0.5, 0.2), ("right", "top"))
+        image[:] = 1.0
+        self.assertEqual(fit_samples._corner(image, 0.5, 0.2), ("left", "top"))
 
 
 if __name__ == "__main__":
